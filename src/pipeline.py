@@ -76,10 +76,36 @@ def validate(val_loader, model, config: Config):
 
 
 def configure_model(config: Config):
-    net = timm.create_model(config.model.model, pretrained=True)
-    net = net.cuda()
+
+    # Create the model architecture without ImageNet pretrained weights
+    net = timm.create_model(
+        config.model.model,
+        pretrained=False,
+        num_classes=config.data.num_class
+    )
+
+    # Ensure a fine-tuned checkpoint is provided
+    if config.model.checkpoint_path is None:
+        raise ValueError("No fine-tuned checkpoint path provided.")
+
+    # Load the selected Camelyon17 checkpoint
+    checkpoint = torch.load(
+        config.model.checkpoint_path,
+        map_location="cpu",
+        weights_only=True
+    )
+
+    net.load_state_dict(
+        checkpoint["model_state_dict"],
+        strict=True
+    )
+
+    # Prepare model for adaptation
+    net = net.to(config.env.device)
     net.eval()
     net.requires_grad_(False)
+
+    print(f"Loaded checkpoint: {config.model.checkpoint_path}")
 
     match config.algo.algorithm:
         case "tent":

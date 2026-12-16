@@ -45,6 +45,8 @@ class ModelConfig:
         "convnext_base",
     ] = "vit_base_patch16_224"
 
+    checkpoint_path: Path | None = None
+
 
 @dataclass
 class DataConfig:
