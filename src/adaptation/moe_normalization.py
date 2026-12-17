@@ -190,6 +190,7 @@ class MoENormalizationLayer(nn.Module):
         self.cnt = torch.zeros(num_expert, device=device)
         self.lb_loss = None
         self.route_prob_list = []
+        self.selected_expert_history = []
         self.cls_feature = None
 
         # 可选梯度钩子注册略
@@ -314,6 +315,10 @@ class MoENormalizationLayer(nn.Module):
         self.lb_loss = self.num_expert * (prob.mean(0) * (cnt / cnt.sum())).sum()
         self.update_coeff(coeff)
         self.topks = topks
+        # Record selected expert IDs for offline routing analysis
+        self.selected_expert_history.append(
+            topks[:, 0].detach().to(torch.uint8).cpu()
+        )
         self.route_prob_list.append(prob.detach().cpu())
 
     def step_once(self):
