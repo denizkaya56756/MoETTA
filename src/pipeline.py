@@ -34,30 +34,24 @@ from src.adaptation.moe_normalization import switch_to_MoE
 
 @CumulativeTimer
 def validate(val_loader, model, config: Config):
-    n_top1, n_top5, n_sample = 0, 0, 0
+    n_top1, n_sample = 0, 0
     for i, batch in enumerate(tqdm(val_loader)):
-        images, target = batch[0].cuda(), batch[1].cuda()
+        images = batch[0].to(config.env.device)
+        target = batch[1].to(config.env.device)
 
         if config.algo.algorithm != "mgtta":
             with torch.no_grad():
                 output = model(images)
         else:
             output, loss = model(images)
-        # measure accuracy and record loss
-        acc1, acc5 = count_correct(output, target, topk=(1, 5))
+        (acc1,) = count_correct(output, target, topk=(1,))
         n_top1 += acc1
-        n_top5 += acc5
         n_sample += images.shape[0]
 
-        del output
-        del target
-        # measure elapsed time
         wandb.log(
             dict(
                 batch_accuracy_1=acc1 / images.shape[0],
-                batch_accuracy_5=acc5 / images.shape[0],
                 overall_accuracy_1=n_top1 / n_sample,
-                overall_accuracy_5=n_top5 / n_sample,
             ),
             step=i,
         )
@@ -65,9 +59,7 @@ def validate(val_loader, model, config: Config):
             tune.report(
                 dict(
                     batch_accuracy_1=acc1 / images.shape[0],
-                    batch_accuracy_5=acc5 / images.shape[0],
                     overall_accuracy_1=n_top1 / n_sample,
-                    overall_accuracy_5=n_top5 / n_sample,
                     step=i,
                 )
             )
