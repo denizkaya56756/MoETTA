@@ -7,6 +7,10 @@ import torch.utils.data
 from torch.utils.data.dataset import Subset
 import timm
 from loguru import logger
+from wilds import get_dataset
+from torch.utils.data import Dataset
+from PIL import Image
+import random
 
 from config import Config
 from .ImageNetMask import r_to_origin, a_to_origin
@@ -35,6 +39,55 @@ COMMON_CORRUPTIONS_4 = [
     "gaussian_blur",
     "saturate",
 ]
+
+class Camelyon17TargetStream(Dataset):
+    def __init__(self, root_dir):
+        self.dataset = get_dataset(
+            dataset="camelyon17",
+            root_dir=root_dir,
+            download=False,
+        )
+
+        # Target hospitals: 1 and 2
+        metadata = self.dataset.metadata_array
+        hospital_ids = metadata[:, 0]
+
+        self.indices = torch.where(
+            (hospital_ids == 1) | (hospital_ids == 2)
+        )[0]
+
+        # Exact preprocessing used during source-model fine-tuning
+        self.transform = transforms.Compose([
+            transforms.Resize((224, 224)),
+            transforms.ToTensor(),
+            transforms.Normalize(
+                mean=[0.485, 0.456, 0.406],
+                std=[0.229, 0.224, 0.225],
+            ),
+        ])
+
+        # Deterministic mixed stream
+        generator = torch.Generator().manual_seed(42)
+        self.indices = self.indices[
+            torch.randperm(len(self.indices), generator=generator)
+        ]
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __getitem__(self, index):
+        original_index = self.indices[index].item()
+
+        image, label, metadata = self.dataset[original_index]
+
+        if not isinstance(image, Image.Image):
+            image = Image.fromarray(image)
+
+        image = self.transform(image)
+
+        hospital_id = metadata[0].item()
+
+        return image, label.long(), hospital_id
 
 COMMON_CORRUPTIONS = COMMON_CORRUPTIONS_15 + COMMON_CORRUPTIONS_4
 
@@ -142,6 +195,10 @@ def prepare_test_data(config: Config):
             dataset_list.append(get_data("imagenet_a", config))
             dataset_list.append(get_data("original", config))
             test_set = torch.utils.data.ConcatDataset(dataset_list)  # 合并多个dataset
+        case "camelyon17":
+            test_set = Camelyon17TargetStream(
+                root_dir="/content/camelyon17_local"
+            )
         case _:
             raise ValueError("Corruption not found!")
 
