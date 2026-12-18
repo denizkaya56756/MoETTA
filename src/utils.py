@@ -1,4 +1,7 @@
-import ray.tune as tune
+try:
+    import ray.tune as tune
+except ImportError:
+    tune = None
 import numpy as np
 import wandb
 from dotenv import dotenv_values, get_key
@@ -19,6 +22,8 @@ from config import Config
 
 
 def build_search_space(yaml_path):
+    if tune is None:
+        raise ImportError("ray[tune] is required to build a Tune search space.")
     space = {}
     with open(yaml_path, "r") as f:
         yaml_dict = yaml.safe_load(f)
@@ -80,27 +85,34 @@ def prefill_pipeline(pipeline, prefill_config):
 def wandb_log(func):
     @functools.wraps(func)
     def pipeline(config: Config, *args, **kwargs):
-        wandb.login(
-            key=get_key(".env", "WANDB_API_KEY"), host=get_key(".env", "WANDB_BASE_URL")
-        )
+        env_path = Path(".env")
+        exclude_keys = (
+            list(dotenv_values(".env").keys()) if env_path.exists() else []
+        ) + ["tune.search_space"]
+        if config.env.wandb_mode in ("online", "shared") and env_path.exists():
+            api_key = get_key(".env", "WANDB_API_KEY")
+            base_url = get_key(".env", "WANDB_BASE_URL")
+            if api_key:
+                wandb.login(key=api_key, host=base_url)
         wandb.init(
             project=config.env.project,
-            name=config.env.name,
+            name=config.env.name or None,
             notes=config.env.notes,
             tags=config.env.tags,
             config=config,
-            group=config.env.group,
+            group=config.env.group or None,
             job_type=config.env.job_type,
             mode=config.env.wandb_mode,
-            save_code=True,
-            config_exclude_keys=list(dotenv_values(".env").keys())
-            + ["tune.search_space"], # exclude sensitive info and large files
+            save_code=config.env.wandb_mode != "disabled",
+            config_exclude_keys=exclude_keys, # exclude sensitive info and large files
         )
-        wandb.run.log_code(Path(__file__).resolve().parent)
-        if config.tune.search_space:
-            wandb.run.log_code(config.tune.search_space)
+        if wandb.run is not None and config.env.wandb_mode != "disabled":
+            wandb.run.log_code(Path(__file__).resolve().parent)
+            if config.tune.search_space:
+                wandb.run.log_code(config.tune.search_space)
         output = func(config, *args, **kwargs)
-        time.sleep(1) # ensure all logs are flushed
+        if config.env.wandb_mode != "disabled":
+            time.sleep(1) # ensure all logs are flushed
         wandb.finish()
         return output
 
@@ -179,10 +191,11 @@ def mem_trace(func):
             f"  Net VRAM Increase: {(final_mem - initial_mem) / 1024**2:.2f} MB"
         )
         logger.info("--------------------------")
-        wandb.summary[f"{func.__name__}_peak_VRAM_usage"] = peak_mem / 1024**2
-        wandb.summary[f"{func.__name__}_net_VRAM_increase"] = (
-            final_mem - initial_mem
-        ) / 1024**2
+        if wandb.run is not None:
+            wandb.summary[f"{func.__name__}_peak_VRAM_usage"] = peak_mem / 1024**2
+            wandb.summary[f"{func.__name__}_net_VRAM_increase"] = (
+                final_mem - initial_mem
+            ) / 1024**2
         return result
 
     return wrapper
@@ -209,11 +222,12 @@ class CumulativeTimer:
             f"[{self.func.__name__}] Call #{self.call_count} finished in {duration:.4f}s"
         )
         logger.debug(self.stats())
-        wandb.summary[f"{self.func.__name__}_total_calls"] = self.call_count
-        wandb.summary[f"{self.func.__name__}_total_time"] = self.total_time
-        wandb.summary[f"{self.func.__name__}_avg_time"] = (
-            self.total_time / self.call_count if self.call_count > 0 else 0
-        )
+        if wandb.run is not None:
+            wandb.summary[f"{self.func.__name__}_total_calls"] = self.call_count
+            wandb.summary[f"{self.func.__name__}_total_time"] = self.total_time
+            wandb.summary[f"{self.func.__name__}_avg_time"] = (
+                self.total_time / self.call_count if self.call_count > 0 else 0
+            )
         return result
 
     def stats(self):

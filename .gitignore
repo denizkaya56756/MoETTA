@@ -7,3 +7,4 @@ __pycache__/
 artifacts/
 *.ipynb
 wandb/
+results/

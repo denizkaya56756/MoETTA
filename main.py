@@ -1,8 +1,4 @@
 import tyro
-import ray.tune.schedulers as schedulers
-import ray.tune as tune
-import ray
-from ray.runtime_env import RuntimeEnv
 from pathlib import Path
 from dotenv import get_key
 from loguru import logger
@@ -19,6 +15,11 @@ def main(config:Config):
     if config.env.local:
         pipeline(config)
         return
+    import ray
+    import ray.tune as tune
+    import ray.tune.schedulers as schedulers
+    from ray.runtime_env import RuntimeEnv
+
     ray.init(
         address=get_key(".env", "RAY_ADDRESS"),
         runtime_env=RuntimeEnv(

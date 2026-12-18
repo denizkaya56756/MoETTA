@@ -12,12 +12,15 @@ class EnvironmentConfig:
     num_cpus: float = 40.0
     num_gpus: float = 1.0
     device: str = "cuda"
-    tags: tuple[str] = ()
+    tags: tuple[str, ...] = ()
     local: bool = False
     notes: str = ""
     job_type: Literal["train","test","debug", "pilot-exp"] = "train"
     wandb_mode: Literal["online", "offline", "disabled", "shared"] = "online"
+    output_dir: Path | None = None
+    save_predictions: bool = True
     # NOTE:Change them according to your environment!
+    camelyon17_data_path: Path = Path("/content/camelyon17_local")
     original_data_path: Path = Path("~/workspace/MoETTA/data/imagenet-1k_2012")
     sketch_data_path: Path = Path("~/workspace/MoETTA/data/imagenet-sketch/sketch")
     adv_data_path: Path = Path("~/workspace/MoETTA/data/imagenet-a")
@@ -44,6 +47,7 @@ class ModelConfig:
         "swin_base_patch4_window7_224",
         "convnext_base",
     ] = "vit_base_patch16_224"
+    checkpoint_path: Path | None = None
 
 
 @dataclass
@@ -51,8 +55,13 @@ class DataConfig:
     num_class: int = 1000
     used_data_num: int = -1  # -1 means to use all the data
     shuffle: bool = True
+    stream_manifest_path: Path | None = None
+    max_per_hospital: int = 15000
+    ece_bins: int = 15
+    trajectory_window: int = 1000
     level: Literal[1, 2, 3, 4, 5] = 5  # corruption level for corrupted dataset
     corruption: Literal[
+        "camelyon17",
         "rendition",
         "sketch",
         "imagenet_a",
@@ -208,6 +217,8 @@ class MoETTAConfig:
     global_router_idx: int = -1
 
     e_margin_coeff: float = 0.4
+
+    log_routing: bool = True
 
     def __post_init__(self):
         if isinstance(self.disabled_layer, str):

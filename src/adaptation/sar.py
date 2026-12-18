@@ -79,9 +79,9 @@ class SAR(nn.Module):
             if wandb.run is not None and wandb.run.summary is not None:
                 wandb.run.summary["num_forwards"] = self.num_forwards
                 wandb.run.summary["num_backwards"] = self.num_backwards
+            self.ema = ema  # update moving average value of loss
             if reset_flag:
                 self.reset()
-            self.ema = ema  # update moving average value of loss
 
         return outputs
 
@@ -107,14 +107,18 @@ def forward_and_adapt_sar(x, model, optimizer, margin, reset_constant, ema):
     """
     num_forward, num_backward = 0, 0
     optimizer.zero_grad()
-    # forward
+    # forward (strict online pre-adaptation predictions)
     outputs = model(x)
+    outputs_pre = outputs.detach()
     num_forward += x.shape[0]
     # adapt
     # filtering reliable samples/gradients for further adaptation; first time forward
     entropys = softmax_entropy(outputs)
     filter_ids_1 = torch.where(entropys < margin)
     entropys = entropys[filter_ids_1]
+    if entropys.numel() == 0:
+        return outputs_pre, ema, False, num_forward, num_backward
+
     loss = entropys.mean(0)
     loss.backward()
     num_backward += entropys.numel()
@@ -122,14 +126,14 @@ def forward_and_adapt_sar(x, model, optimizer, margin, reset_constant, ema):
     optimizer.first_step(
         zero_grad=True
     )  # compute \hat{\epsilon(\Theta)} for first order approximation, Eqn. (4)
-    if filter_ids_1[0].size(0) > 0:
-        num_forward += x.shape[0]
-        outputs = model(x)
-        entropys2 = softmax_entropy(outputs)
-        # entropys2 = entropys2[filter_ids_1]  # second time forward
-        filter_ids_2 = torch.where(
-            entropys2 < margin
-        )  # here filtering reliable samples again, since model weights have been changed to \Theta+\hat{\epsilon(\Theta)}
+    num_forward += x.shape[0]
+    outputs_perturbed = model(x)
+    entropys2 = softmax_entropy(outputs_perturbed)
+    # entropys2 = entropys2[filter_ids_1]  # second time forward
+    filter_ids_2 = torch.where(
+        entropys2 < margin
+    )  # here filtering reliable samples again, since model weights have been changed to \Theta+\hat{\epsilon(\Theta)}
+    if filter_ids_2[0].size(0) > 0:
         loss_second = entropys2[filter_ids_2].mean(0)
         num_backward += entropys2[filter_ids_2].numel()
         if not np.isnan(loss_second.item()):
@@ -139,15 +143,23 @@ def forward_and_adapt_sar(x, model, optimizer, margin, reset_constant, ema):
         # second time backward, update model weights using gradients at \Theta+\hat{\epsilon(\Theta)}
         loss_second.backward()
         optimizer.second_step(zero_grad=True)
+    else:
+        # Restore unperturbed weights when second-stage filter rejects all samples (e.g. small batch sizes)
+        with torch.no_grad():
+            for group in optimizer.param_groups:
+                for p in group["params"]:
+                    if "old_p" in optimizer.state[p]:
+                        p.data = optimizer.state[p]["old_p"]
+        optimizer.zero_grad()
 
     # perform model recovery
     reset_flag = False
     if ema is not None:
-        if ema < 0.2:
-            print("ema < 0.2, now reset the model")
+        if ema < reset_constant:
+            print(f"ema < {reset_constant}, now reset the model")
             reset_flag = True
 
-    return outputs, ema, reset_flag, num_forward, num_backward
+    return outputs_pre, ema, reset_flag, num_forward, num_backward
 
 
 def collect_params(model):

@@ -91,7 +91,7 @@ class MoETTA(nn.Module):
         self.normal_layer = normal_layer
         self.pass_through_coeff = pass_through_coeff
         self.e_margin_coeff = e_margin_coeff
-        self.criterion_mse = nn.MSELoss(reduction="none").cuda()
+        self.criterion_mse = nn.MSELoss(reduction="none").to(self.device)
         self.global_router_idx = global_router_idx
         self.normal_layers = []
         self.output_list = []
@@ -100,6 +100,8 @@ class MoETTA(nn.Module):
         self.biased_probs = []
         self.cnt = torch.zeros(self.num_expert).to(self.device)
         self.filtered_cnt = 0
+        self.seen_cnt = 0
+        self.log_routing = getattr(config.algo.moetta, "log_routing", True)
         self.construct_model()
         self.optimizer = torch.optim.SGD(
             self.get_params(), lr=config.algo.moetta.lr, momentum=0.9
@@ -166,6 +168,7 @@ class MoETTA(nn.Module):
                 logger=self.moe_logger,
                 grad_hook=self.grad_hook,
                 pass_through_coeff=self.pass_through_coeff,
+                log_routing=self.log_routing,
             )
             if idx == self.global_router_idx:
                 new_mod.register_forward_pre_hook(router_hook)
@@ -218,14 +221,17 @@ class MoETTA(nn.Module):
                 else prob / prob.detach(),
             )
             coeff = coeff.unsqueeze(0).repeat(B, 1)
-            topks = topks.repeat(B, 1)
+            topks = topks.unsqueeze(0).repeat(B, 1)
         return coeff, topks, biased_prob, route_prob
 
     @torch.enable_grad()
     def forward(self, x):
+        batch_size_curr = x.shape[0]
         output = self.model(x)
-        lb_loss = self.collect_lb_loss().sum()
-        wandb.log({"aux_loss": lb_loss}, step=self.step)
+        has_moe = len(self.moe_layer) > 0
+        lb_loss = self.collect_lb_loss().sum() if has_moe else torch.tensor(0.0, device=self.device)
+        if wandb.run is not None:
+            wandb.log({"aux_loss": lb_loss}, step=self.step)
         entropy = softmax_entropy(output)
         self.output_list.append(output.detach().cpu())
         mean_entropy = entropy.detach().mean()
@@ -239,59 +245,68 @@ class MoETTA(nn.Module):
         if self.dynamic_threshold:
             if len(self.entropys) == 1:
                 self.threshold = mean_entropy
-            else:
+            elif old_avg > 0:
                 self.threshold *= new_avg / old_avg
         if self.dynamic_lb:
             if len(self.entropys) == 1:
                 self.lb_coeff = mean_entropy * self.lb_coeff
-            else:
+            elif old_avg > 0:
                 self.lb_coeff *= new_avg / old_avg
-        wandb.log({"threshold": self.threshold}, step=self.step)
-        wandb.log({"lb_coeff": self.lb_coeff}, step=self.step)
+        if wandb.run is not None:
+            wandb.log({"threshold": self.threshold}, step=self.step)
+            wandb.log({"lb_coeff": self.lb_coeff}, step=self.step)
         entropy = entropy[entropy <= self.threshold]
         coeff = (
-            1 / (torch.exp(entropy.detach() - self.e_margin_coeff * math.log(1000)))
+            1
+            / (
+                torch.exp(
+                    entropy.detach()
+                    - self.e_margin_coeff * math.log(self.config.data.num_class)
+                )
+            )
             if self.weight_by_entropy
             else 1
         )
-        wandb.log({"entropy": mean_entropy, "min_entropy": min_entropy}, step=self.step)
-        # DeYO set 0.5*log(1000)
-        # SAR set 0.4*log(1000)
+        if wandb.run is not None:
+            wandb.log({"entropy": mean_entropy, "min_entropy": min_entropy}, step=self.step)
+        # DeYO set 0.5*log(num_class)
+        # SAR set 0.4*log(num_class)
         self.optimizer.zero_grad()
-        ((coeff * entropy).mean() + self.lb_coeff * lb_loss).backward()
-        self.optimizer.step()
-        self.filtered_cnt += self.config.train.batch_size - entropy.numel()
-        wandb.log(
-            {
-                "overall_filter_ratio": self.filtered_cnt
-                / (self.config.train.batch_size * (self.step + 1)),
-                "batch_filter_ratio": (self.config.train.batch_size - entropy.numel())
-                / self.config.train.batch_size,
-            },
-            step=self.step,
-        )
-        self.step_once()
+        if entropy.numel() > 0:
+            ((coeff * entropy).mean() + self.lb_coeff * lb_loss).backward()
+            self.optimizer.step()
+            self.optimizer.zero_grad()
 
-        if not self.self_router:
-            self.probs.append(self.model.route_prob)
-            self.biased_probs.append(self.model.biased_prob)
-            route_prob_max, selected = torch.topk(
-                self.model.biased_prob, self.config.train.topk
-            )
-            self.cnt[selected] += 1
-            table = wandb.Table(
-                data=[[label, val] for label, val in enumerate(self.cnt)],
-                columns=["expert", "cnt"],
-            )
+        filtered_in_batch = batch_size_curr - entropy.numel()
+        self.filtered_cnt += filtered_in_batch
+        self.seen_cnt += batch_size_curr
+        if wandb.run is not None:
             wandb.log(
                 {
-                    "expert_distribution": wandb.plot.bar(
-                        table, "label", "value", title="Expert Distribution"
-                    )
+                    "overall_filter_ratio": self.filtered_cnt / max(self.seen_cnt, 1),
+                    "batch_filter_ratio": filtered_in_batch / max(batch_size_curr, 1),
                 },
                 step=self.step,
             )
-        return output
+        self.step_once()
+
+        if not self.self_router and hasattr(self, "biased_prob"):
+            self.probs.append(self.route_prob.detach().cpu())
+            self.biased_probs.append(self.biased_prob.detach().cpu())
+            if wandb.run is not None:
+                table = wandb.Table(
+                    data=[[label, val.item()] for label, val in enumerate(self.cnt)],
+                    columns=["expert", "cnt"],
+                )
+                wandb.log(
+                    {
+                        "expert_distribution": wandb.plot.bar(
+                            table, "expert", "cnt", title="Expert Distribution"
+                        )
+                    },
+                    step=self.step,
+                )
+        return output.detach()
 
     def set_coeff(self, coeff: torch.Tensor):
         """
@@ -354,3 +369,63 @@ class MoETTA(nn.Module):
                 if name in ["weight", "bias"]:  # weight is scale, bias is shift
                     params.append(p)
         return params
+
+    @torch.no_grad()
+    def export_routing_and_experts(self) -> dict:
+        """Export per-sample top-1 expert selections, load counts, and final expert affine shifts."""
+        if not self.moe_layer:
+            return {
+                "layer_indices": [],
+                "num_expert": self.num_expert,
+                "selected_experts": torch.empty((0, 0), dtype=torch.uint8),
+                "expert_load_counts": torch.empty((0, self.num_expert), dtype=torch.long),
+                "experts_weight": torch.empty(0),
+                "experts_bias": torch.empty(0),
+                "shared_weight": torch.empty(0),
+                "shared_bias": torch.empty(0),
+                "filtered_cnt": int(self.filtered_cnt),
+                "seen_cnt": int(self.seen_cnt),
+            }
+
+        layer_indices = [int(layer.idx) for layer in self.moe_layer]
+        per_layer_selected = []
+        for layer in self.moe_layer:
+            if layer.selected_expert_history:
+                per_layer_selected.append(torch.cat(layer.selected_expert_history, dim=0))
+            else:
+                per_layer_selected.append(torch.empty((0,), dtype=torch.uint8))
+
+        selected_experts = (
+            torch.stack(per_layer_selected, dim=1)
+            if per_layer_selected and per_layer_selected[0].numel() > 0
+            else torch.empty((0, len(self.moe_layer)), dtype=torch.uint8)
+        )
+        expert_load_counts = torch.stack(
+            [layer.cnt.detach().cpu().long() for layer in self.moe_layer], dim=0
+        )
+        experts_weight = torch.stack(
+            [layer.experts_weight.detach().cpu().float() for layer in self.moe_layer], dim=0
+        )
+        experts_bias = torch.stack(
+            [layer.experts_bias.detach().cpu().float() for layer in self.moe_layer], dim=0
+        )
+        shared_weight = torch.stack(
+            [layer.weight.detach().cpu().float() for layer in self.moe_layer], dim=0
+        )
+        shared_bias = torch.stack(
+            [layer.bias.detach().cpu().float() for layer in self.moe_layer], dim=0
+        )
+        return {
+            "layer_indices": layer_indices,
+            "num_expert": int(self.num_expert),
+            "topk": int(self.topk),
+            "self_router": bool(self.self_router),
+            "selected_experts": selected_experts,
+            "expert_load_counts": expert_load_counts,
+            "experts_weight": experts_weight,
+            "experts_bias": experts_bias,
+            "shared_weight": shared_weight,
+            "shared_bias": shared_bias,
+            "filtered_cnt": int(self.filtered_cnt),
+            "seen_cnt": int(self.seen_cnt),
+        }

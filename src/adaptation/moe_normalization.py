@@ -131,6 +131,7 @@ class MoENormalizationLayer(nn.Module):
         grad_hook: bool = False,
         pass_through_coeff: bool = True,
         device: str = "cuda",
+        log_routing: bool = True,
     ):
         super().__init__()
         assert num_expert > 0, "专家数必须大于 0"
@@ -169,6 +170,7 @@ class MoENormalizationLayer(nn.Module):
         self.experts_bias.data *= factor_b
 
         # 路由器
+        self.router = None
         if self_router:
             in_features = self.weight.numel()
             self.router = nn.Linear(in_features, num_expert, device=device)
@@ -189,7 +191,9 @@ class MoENormalizationLayer(nn.Module):
         self.pass_through_coeff = pass_through_coeff
         self.cnt = torch.zeros(num_expert, device=device)
         self.lb_loss = None
+        self.log_routing = log_routing
         self.route_prob_list = []
+        self.selected_expert_history = []
         self.cls_feature = None
 
         # 可选梯度钩子注册略
@@ -314,7 +318,8 @@ class MoENormalizationLayer(nn.Module):
         self.lb_loss = self.num_expert * (prob.mean(0) * (cnt / cnt.sum())).sum()
         self.update_coeff(coeff)
         self.topks = topks
-        self.route_prob_list.append(prob.detach().cpu())
+        if self.log_routing:
+            self.route_prob_list.append(prob.detach().to(torch.float16).cpu())
 
     def step_once(self):
         self.step += 1
@@ -325,6 +330,10 @@ class MoENormalizationLayer(nn.Module):
         )
         if self.router is not None:
             self.get_topks(x)
+        if self.log_routing and self.topks is not None:
+            self.selected_expert_history.append(
+                self.topks[:, 0].detach().to(torch.uint8).cpu()
+            )
         final_weight, final_bias = fuse_params(
             self.experts_weight,
             self.experts_bias,

@@ -1,13 +1,21 @@
-import torch
-import timm
 import math
+import time
+import torch
+import torch.nn as nn
+from torch.utils.data import Subset
+import timm
 from tqdm import tqdm
 import wandb
-import ray.tune as tune
-from torch.utils.data import Subset
-import torch.nn as nn
+from loguru import logger
+
+try:
+    import ray.tune as tune
+except ImportError:
+    tune = None
 
 from config import Config
+from src.checkpoint_utils import load_finetuned_checkpoint
+from src.evaluation import OnlinePathologyEvaluator, save_run_artifacts
 from src.utils import (
     wandb_log,
     deterministic,
@@ -32,52 +40,168 @@ from src.adaptation.moetta import MoETTA
 from src.adaptation.moe_normalization import switch_to_MoE
 
 
+def resolve_device(requested_device: str) -> torch.device:
+    if requested_device.startswith("cuda") and not torch.cuda.is_available():
+        logger.warning(
+            f"Requested device '{requested_device}' is unavailable; falling back to CPU."
+        )
+        return torch.device("cpu")
+    return torch.device(requested_device)
+
+
 @CumulativeTimer
 def validate(val_loader, model, config: Config):
+    device = resolve_device(config.env.device)
+    use_cuda = device.type == "cuda"
+    if use_cuda:
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)
+
+    topk = (1, 5) if config.data.num_class >= 5 else (1,)
+    evaluator = OnlinePathologyEvaluator(
+        num_classes=config.data.num_class,
+        ece_bins=config.data.ece_bins,
+        window_size=config.data.trajectory_window,
+    )
+
     n_top1, n_top5, n_sample = 0, 0, 0
+    wall_start = time.perf_counter()
+
     for i, batch in enumerate(tqdm(val_loader)):
-        images, target = batch[0].cuda(), batch[1].cuda()
+        images = batch[0].to(device, non_blocking=use_cuda)
+        target = batch[1].to(device, non_blocking=use_cuda)
+        hospital_ids = batch[2] if len(batch) > 2 else None
+        slide_ids = batch[3] if len(batch) > 3 else None
+
+        if use_cuda:
+            torch.cuda.synchronize(device)
+        step_t0 = time.perf_counter()
 
         if config.algo.algorithm != "mgtta":
             with torch.no_grad():
                 output = model(images)
         else:
-            output, loss = model(images)
-        # measure accuracy and record loss
-        acc1, acc5 = count_correct(output, target, topk=(1, 5))
+            output, _ = model(images)
+
+        if use_cuda:
+            torch.cuda.synchronize(device)
+        step_dt = time.perf_counter() - step_t0
+
+        evaluator.update(
+            logits=output,
+            targets=target,
+            hospital_ids=hospital_ids,
+            slide_ids=slide_ids,
+            step_time_sec=step_dt,
+        )
+
+        counts = count_correct(output, target, topk=topk)
+        acc1 = counts[0]
         n_top1 += acc1
-        n_top5 += acc5
         n_sample += images.shape[0]
+
+        log_payload = {
+            "batch_accuracy_1": acc1 / images.shape[0],
+            "overall_accuracy_1": n_top1 / n_sample,
+        }
+        if len(counts) > 1:
+            acc5 = counts[1]
+            n_top5 += acc5
+            log_payload["batch_accuracy_5"] = acc5 / images.shape[0]
+            log_payload["overall_accuracy_5"] = n_top5 / n_sample
+
+        if wandb.run is not None:
+            wandb.log(log_payload, step=i)
+        if config.tune.search_space and tune is not None:
+            tune.report({**log_payload, "step": i})
 
         del output
         del target
-        # measure elapsed time
-        wandb.log(
-            dict(
-                batch_accuracy_1=acc1 / images.shape[0],
-                batch_accuracy_5=acc5 / images.shape[0],
-                overall_accuracy_1=n_top1 / n_sample,
-                overall_accuracy_5=n_top5 / n_sample,
-            ),
-            step=i,
+
+    if use_cuda:
+        torch.cuda.synchronize(device)
+    total_wall_sec = time.perf_counter() - wall_start
+    peak_vram_bytes = torch.cuda.max_memory_allocated(device) if use_cuda else None
+
+    metrics_summary, prediction_tensors = evaluator.summarize(
+        total_wall_time_sec=total_wall_sec,
+        peak_vram_bytes=peak_vram_bytes,
+    )
+    metrics_summary["config_metadata"] = {
+        "algorithm": config.algo.algorithm,
+        "model": config.model.model,
+        "checkpoint_path": str(config.model.checkpoint_path) if config.model.checkpoint_path else None,
+        "corruption": config.data.corruption,
+        "stream_manifest_path": str(config.data.stream_manifest_path) if config.data.stream_manifest_path else None,
+        "batch_size": config.train.batch_size,
+        "seed": config.train.seed,
+        "num_class": config.data.num_class,
+        "num_expert": config.algo.moetta.num_expert if config.algo.algorithm == "moetta" else None,
+        "lb_coeff": config.algo.moetta.lb_coeff if config.algo.algorithm == "moetta" else None,
+        "disabled_layer": config.algo.moetta.disabled_layer if config.algo.algorithm == "moetta" else None,
+        "normal_layer": config.algo.moetta.normal_layer if config.algo.algorithm == "moetta" else None,
+    }
+
+    overall_m = metrics_summary.get("overall", {})
+    logger.info(
+        f"Evaluation summary [{config.algo.algorithm}]: "
+        f"Acc={overall_m.get('accuracy')}, "
+        f"BalAcc={overall_m.get('balanced_accuracy')}, "
+        f"AUROC={overall_m.get('auroc')}, "
+        f"ECE={overall_m.get('ece')}"
+    )
+
+    if wandb.run is not None and wandb.run.summary is not None:
+        for split_key in ("overall", "hospital_1", "hospital_2", "worst_hospital", "source_forgetting"):
+            if split_key in metrics_summary and isinstance(metrics_summary[split_key], dict):
+                for metric_k, metric_v in metrics_summary[split_key].items():
+                    if isinstance(metric_v, (int, float, str)) or metric_v is None:
+                        wandb.run.summary[f"{split_key}/{metric_k}"] = metric_v
+
+    routing_export = None
+    if config.algo.algorithm == "moetta" and hasattr(model, "export_routing_and_experts"):
+        routing_export = model.export_routing_and_experts()
+        routing_export["hospital_ids"] = prediction_tensors.get("hospital_ids")
+        routing_export["targets"] = prediction_tensors.get("targets")
+        routing_export["slide_ids"] = prediction_tensors.get("slide_ids")
+
+    if config.env.output_dir is not None:
+        saved_path = save_run_artifacts(
+            output_dir=config.env.output_dir,
+            metrics=metrics_summary,
+            predictions=prediction_tensors,
+            routing=routing_export,
+            save_predictions=config.env.save_predictions,
         )
-        if config.tune.search_space:
-            tune.report(
-                dict(
-                    batch_accuracy_1=acc1 / images.shape[0],
-                    batch_accuracy_5=acc5 / images.shape[0],
-                    overall_accuracy_1=n_top1 / n_sample,
-                    overall_accuracy_5=n_top5 / n_sample,
-                    step=i,
-                )
+        logger.info(f"Saved run metrics and artifacts to {saved_path}")
+
+    validate.last_summary = metrics_summary
+    return n_top1 / max(n_sample, 1)
+
+
+def configure_model(config: Config, wilds_dataset=None):
+    device = resolve_device(config.env.device)
+    device_str = str(device)
+
+    if config.model.checkpoint_path is not None:
+        net = timm.create_model(
+            config.model.model,
+            pretrained=False,
+            num_classes=config.data.num_class,
+        )
+        load_finetuned_checkpoint(net, config.model.checkpoint_path)
+    else:
+        if config.data.corruption == "camelyon17":
+            raise ValueError(
+                "Camelyon17 evaluation requires `--model.checkpoint_path` pointing to a fine-tuned 2-class checkpoint."
             )
+        net = timm.create_model(
+            config.model.model,
+            pretrained=True,
+            num_classes=config.data.num_class,
+        )
 
-    return n_top1 / n_sample
-
-
-def configure_model(config: Config):
-    net = timm.create_model(config.model.model, pretrained=True)
-    net = net.cuda()
+    net = net.to(device)
     net.eval()
     net.requires_grad_(False)
 
@@ -90,45 +214,47 @@ def configure_model(config: Config):
             optimizer = torch.optim.SGD(params, config.algo.tent.lr, momentum=0.9)
             adapt_model = tent.Tent(net, optimizer)
         case "eata":
-            # compute fisher informatrix
-            fisher_dataset = get_data("original", config)
-            fisher_dataset = Subset(
-                fisher_dataset,
-                torch.randperm(len(fisher_dataset))[: config.algo.eata.fisher_size],
-            )
+            # Compute Fisher diagonal on source-domain samples
+            if config.data.corruption == "camelyon17":
+                from src.dataset.camelyon17 import Camelyon17FisherDataset
+
+                fisher_dataset = Camelyon17FisherDataset(
+                    root_dir=config.env.camelyon17_data_path,
+                    fisher_size=config.algo.eata.fisher_size,
+                    seed=config.train.seed,
+                    wilds_dataset=wilds_dataset,
+                )
+            else:
+                base_fisher = get_data("original", config)
+                take = min(config.algo.eata.fisher_size, len(base_fisher))
+                fisher_dataset = Subset(
+                    base_fisher,
+                    torch.randperm(len(base_fisher))[:take],
+                )
             fisher_loader = torch.utils.data.DataLoader(
                 fisher_dataset,
                 batch_size=config.train.batch_size,
-                shuffle=config.data.shuffle,
+                shuffle=False,
                 num_workers=config.train.workers,
-                pin_memory=True,
-            )
-            fisher_loader = torch.utils.data.DataLoader(
-                fisher_dataset,
-                batch_size=config.train.batch_size,
-                shuffle=config.data.shuffle,
-                num_workers=config.train.workers,
-                pin_memory=True,
+                pin_memory=(device.type == "cuda"),
             )
 
             net = eata.configure_model(net)
             if config.algo.switch_to_MoE:
                 switch_to_MoE(net, config)
-            params, param_names = eata.collect_params(net)
+            params, _ = eata.collect_params(net)
             ewc_optimizer = torch.optim.SGD(params, 0.001)
             fishers = {}
-            train_loss_fn = nn.CrossEntropyLoss().cuda()
-            for iter_, (images, targets) in enumerate(fisher_loader, start=1):
-                if torch.cuda.is_available():
-                    targets = targets.cuda(non_blocking=True)
-                    images = images.cuda(non_blocking=True)
+            train_loss_fn = nn.CrossEntropyLoss().to(device)
+            for iter_, batch in enumerate(fisher_loader, start=1):
+                images = batch[0].to(device, non_blocking=(device.type == "cuda"))
                 outputs = net(images)
-                _, targets = outputs.max(1)
-                loss = train_loss_fn(outputs, targets)
+                _, pseudo_targets = outputs.max(1)
+                loss = train_loss_fn(outputs, pseudo_targets)
                 loss.backward()
                 for name, param in net.named_parameters():
                     if param.grad is not None:
-                        if iter_ > 1:
+                        if iter_ > 1 and name in fishers:
                             fisher = (
                                 param.grad.data.clone().detach() ** 2 + fishers[name][0]
                             )
@@ -177,12 +303,12 @@ def configure_model(config: Config):
             optimizer = torch.optim.SGD(params, lr=config.algo.cotta.lr, momentum=0.9)
             adapt_model = cotta.CoTTA(net, optimizer, steps=1, episodic=False)
         case "mgtta":
-            net = FOAViT(net).cuda()
+            net = FOAViT(net).to(device)
             mgg = mgtta.create_mgg(
                 config.algo.mgtta.mgg_path,
                 hidden_size=config.algo.mgtta.ttt_hidden_size,
                 num_attention_heads=config.algo.mgtta.num_attention_heads,
-            ).cuda()
+            ).to(device)
             adapt_model = mgtta.MGTTA(
                 net, mgg, config.algo.mgtta.lr, norm_dim=config.algo.mgtta.norm_dim
             )
@@ -192,7 +318,7 @@ def configure_model(config: Config):
                 batch_size=config.train.batch_size,
                 shuffle=config.data.shuffle,
                 num_workers=config.train.workers,
-                pin_memory=True,
+                pin_memory=(device.type == "cuda"),
             )
             adapt_model.obtain_origin_stat(
                 train_loader, config.algo.mgtta.train_info_path
@@ -225,13 +351,13 @@ def configure_model(config: Config):
                 decay=config.algo.moetta.decay,
                 self_router=config.algo.moetta.self_router,
                 samplewise=config.algo.moetta.samplewise,
-                moe_logger=get_logger(config),
+                moe_logger=get_logger(config) if config.env.wandb_mode != "disabled" else None,
                 grad_hook=config.algo.moetta.grad_hook,
                 disabled_layer=config.algo.moetta.disabled_layer,
                 normal_layer=config.algo.moetta.normal_layer,
                 pass_through_coeff=config.algo.moetta.pass_through_coeff,
                 global_router_idx=config.algo.moetta.global_router_idx,
-                device=config.env.device
+                device=device_str,
             )
         case _:
             raise ValueError("Invalid algorithm!")
