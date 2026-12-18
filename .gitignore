@@ -2,9 +2,9 @@ data/
 .venv/
 __pycache__/
 *.ipynb
+!notebooks/*.ipynb
 .env
 .ruff_cache/
 artifacts/
-*.ipynb
 wandb/
 results/

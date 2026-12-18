@@ -262,7 +262,9 @@ def build_all_camelyon17_manifests(
             eval_slides_by_hosp[h_id] = eval_slides
             mask = (hospital_ids == h_id) & torch.isin(slide_ids, torch.tensor(val_slides))
             val_parts.append(torch.where(mask)[0])
-        val_indices = torch.cat(val_parts, dim=0)
+        val_raw = torch.cat(val_parts, dim=0)
+        val_gen = torch.Generator().manual_seed(0)
+        val_indices = val_raw[torch.randperm(len(val_raw), generator=val_gen)]
 
     # Strict slide-disjoint assertion across validation and evaluation pools
     eval_pool_by_hosp: dict[int, torch.Tensor] = {}

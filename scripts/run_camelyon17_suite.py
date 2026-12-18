@@ -2,7 +2,7 @@
 
 Stages correspond directly to Phase B of the project roadmap:
   - `sanity`:          No-adaptation sanity check across source models 1..3
-  - `tuning`:          Hyperparameter validation sweep on `validation_indices.pt` (Model 1)
+  - `tuning`:          Hyperparameter validation sweep on `validation_indices.pt` (Model 1) + writes `selected_lrs.json`
   - `single_hospital`: Single-hospital unmixed reference streams (Hosp. 1 alone, Hosp. 2 alone)
   - `main_model1`:     Main mixed-stream comparison (`noadapt,tent,eata,sar,deyo,moetta` x 3 seeds on Model 1)
   - `main_models23`:   Source-model variance runs (all 6 methods x seed 42 on Models 2 & 3)
@@ -15,12 +15,76 @@ Stages correspond directly to Phase B of the project roadmap:
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 import subprocess
 import sys
 
 METHODS_ALL = ("noadapt", "tent", "eata", "sar", "deyo", "moetta")
 METHODS_ADAPT = ("tent", "eata", "sar", "deyo", "moetta")
+
+LR_GRID: dict[str, list[str]] = {
+    "tent": ["1e-4", "5e-4", "1e-3"],
+    "eata": ["1e-4", "5e-4", "1e-3"],
+    "sar": ["1e-4", "5e-4", "1e-3"],
+    "deyo": ["5e-5", "1e-4", "5e-4"],
+    "moetta": ["3e-4", "1e-3", "3e-3"],
+}
+
+
+def select_best_validation_lrs(tuning_dir: Path, write_json: bool = True) -> dict[str, str]:
+    """Select best validation LR per method by highest balanced_accuracy (tie-break: lowest ECE)."""
+    selected: dict[str, str] = {}
+    details: dict[str, list[dict]] = {}
+    if not tuning_dir.exists():
+        return selected
+
+    for algo, lrs in LR_GRID.items():
+        candidates: list[dict] = []
+        for lr in lrs:
+            m_path = tuning_dir / f"{algo}_lr{lr}" / "metrics.json"
+            if not m_path.exists():
+                continue
+            with open(m_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            overall = data.get("overall", {})
+            bal_acc = overall.get("balanced_accuracy")
+            ece = overall.get("ece")
+            acc = overall.get("accuracy")
+            if bal_acc is None:
+                continue
+            candidates.append(
+                {
+                    "lr": lr,
+                    "balanced_accuracy": float(bal_acc),
+                    "accuracy": float(acc) if acc is not None else 0.0,
+                    "ece": float(ece) if ece is not None else 1.0,
+                }
+            )
+        if candidates:
+            candidates.sort(key=lambda c: (c["balanced_accuracy"], -c["ece"]), reverse=True)
+            selected[algo] = candidates[0]["lr"]
+            details[algo] = candidates
+
+    if write_json and selected:
+        tuning_dir.mkdir(parents=True, exist_ok=True)
+        out_file = tuning_dir / "selected_lrs.json"
+        with open(out_file, "w", encoding="utf-8") as f:
+            json.dump({"selected_lrs": selected, "trials": details}, f, indent=2)
+    return selected
+
+
+def load_tuned_lrs(results_dir: Path, use_default_lrs: bool = False) -> dict[str, str]:
+    if use_default_lrs:
+        return {}
+    tuning_dir = results_dir / "step1_tuning"
+    saved_file = tuning_dir / "selected_lrs.json"
+    if saved_file.exists():
+        with open(saved_file, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        if isinstance(payload, dict) and "selected_lrs" in payload:
+            return {str(k): str(v) for k, v in payload["selected_lrs"].items()}
+    return select_best_validation_lrs(tuning_dir, write_json=False)
 
 
 def run_job(
@@ -34,6 +98,7 @@ def run_job(
     batch_size: int = 32,
     seed: int = 42,
     extra_args: list[str] | None = None,
+    tuned_lrs: dict[str, str] | None = None,
     overwrite: bool = False,
     dry_run: bool = False,
 ) -> None:
@@ -41,6 +106,15 @@ def run_job(
     if metrics_file.exists() and not overwrite:
         print(f"[SKIP] Completed run found: {metrics_file}")
         return
+
+    merged_extra = list(extra_args) if extra_args else []
+    lr_flag = f"--algo.{algorithm}.lr"
+    if (
+        tuned_lrs
+        and algorithm in tuned_lrs
+        and lr_flag not in merged_extra
+    ):
+        merged_extra = [lr_flag, tuned_lrs[algorithm], *merged_extra]
 
     cmd = [
         python_exe,
@@ -61,8 +135,8 @@ def run_job(
         "--train.seed",
         str(seed),
     ]
-    if extra_args:
-        cmd.extend(extra_args)
+    if merged_extra:
+        cmd.extend(merged_extra)
 
     print(f"[RUN] {' '.join(cmd)}")
     if not dry_run:
@@ -105,6 +179,11 @@ def main() -> None:
         action="store_true",
         help="Apply proposal budget cut order: shorten batch-size sweep to {1,4,16,32} x 1 seed and ablations to 1 seed.",
     )
+    parser.add_argument(
+        "--use-default-lrs",
+        action="store_true",
+        help="Ignore step1_tuning/selected_lrs.json and use config.py default learning rates.",
+    )
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
@@ -113,6 +192,15 @@ def main() -> None:
     py = sys.executable
     ckpt1 = resolve_checkpoint(args.checkpoints_dir, 1)
     seeds_full = [42] if args.fast_cut else [42, 123, 999]
+    tuned_lrs = (
+        {}
+        if args.stage in ("sanity", "tuning")
+        else load_tuned_lrs(args.results_dir, use_default_lrs=args.use_default_lrs)
+    )
+    if tuned_lrs:
+        print(f"[INFO] Active validation-tuned learning rates: {tuned_lrs}")
+    elif args.stage not in ("sanity", "tuning"):
+        print("[INFO] No step1_tuning/selected_lrs.json found; falling back to config.py default LRs.")
 
     if args.stage == "sanity":
         manifest = args.manifests_dir / "evaluation_stream_seed_42.pt"
@@ -134,19 +222,13 @@ def main() -> None:
 
     elif args.stage == "tuning":
         val_manifest = args.manifests_dir / "validation_indices.pt"
-        lr_grid = {
-            "tent": ["1e-4", "5e-4", "1e-3"],
-            "eata": ["1e-4", "5e-4", "1e-3"],
-            "sar": ["1e-4", "5e-4", "1e-3"],
-            "deyo": ["5e-5", "1e-4", "5e-4"],
-            "moetta": ["3e-4", "1e-3", "3e-3"],
-        }
-        for algo, lrs in lr_grid.items():
+        tuning_dir = args.results_dir / "step1_tuning"
+        for algo, lrs in LR_GRID.items():
             for lr in lrs:
                 run_job(
                     repo_root,
                     py,
-                    args.results_dir / "step1_tuning" / f"{algo}_lr{lr}",
+                    tuning_dir / f"{algo}_lr{lr}",
                     args.data_root,
                     ckpt1,
                     val_manifest,
@@ -157,6 +239,10 @@ def main() -> None:
                     overwrite=args.overwrite,
                     dry_run=args.dry_run,
                 )
+        if not args.dry_run:
+            selected = select_best_validation_lrs(tuning_dir, write_json=True)
+            print(f"[TUNING COMPLETE] Selected best validation LRs -> {tuning_dir / 'selected_lrs.json'}:")
+            print(json.dumps(selected, indent=2))
 
     elif args.stage == "single_hospital":
         for h_id in (1, 2):
@@ -172,6 +258,7 @@ def main() -> None:
                     algo,
                     batch_size=args.batch_size,
                     seed=42,
+                    tuned_lrs=tuned_lrs,
                     overwrite=args.overwrite,
                     dry_run=args.dry_run,
                 )
@@ -191,6 +278,7 @@ def main() -> None:
                     algo,
                     batch_size=args.batch_size,
                     seed=seed,
+                    tuned_lrs=tuned_lrs,
                     overwrite=args.overwrite,
                     dry_run=args.dry_run,
                 )
@@ -210,6 +298,7 @@ def main() -> None:
                     algo,
                     batch_size=args.batch_size,
                     seed=42,
+                    tuned_lrs=tuned_lrs,
                     overwrite=args.overwrite,
                     dry_run=args.dry_run,
                 )
@@ -228,6 +317,7 @@ def main() -> None:
                     algo,
                     batch_size=args.batch_size,
                     seed=seed,
+                    tuned_lrs=tuned_lrs,
                     overwrite=args.overwrite,
                     dry_run=args.dry_run,
                 )
@@ -248,6 +338,7 @@ def main() -> None:
                         algo,
                         batch_size=bs,
                         seed=seed,
+                        tuned_lrs=tuned_lrs,
                         overwrite=args.overwrite,
                         dry_run=args.dry_run,
                     )
@@ -268,6 +359,7 @@ def main() -> None:
                         algo,
                         batch_size=args.batch_size,
                         seed=seed,
+                        tuned_lrs=tuned_lrs,
                         overwrite=args.overwrite,
                         dry_run=args.dry_run,
                     )
@@ -288,6 +380,7 @@ def main() -> None:
                     batch_size=args.batch_size,
                     seed=seed,
                     extra_args=["--algo.moetta.num_expert", str(k)],
+                    tuned_lrs=tuned_lrs,
                     overwrite=args.overwrite,
                     dry_run=args.dry_run,
                 )
@@ -304,6 +397,7 @@ def main() -> None:
                     batch_size=args.batch_size,
                     seed=seed,
                     extra_args=["--algo.moetta.lb_coeff", lb],
+                    tuned_lrs=tuned_lrs,
                     overwrite=args.overwrite,
                     dry_run=args.dry_run,
                 )
@@ -331,6 +425,7 @@ def main() -> None:
                     batch_size=args.batch_size,
                     seed=seed,
                     extra_args=v_args,
+                    tuned_lrs=tuned_lrs,
                     overwrite=args.overwrite,
                     dry_run=args.dry_run,
                 )
@@ -348,6 +443,7 @@ def main() -> None:
                         algo,
                         batch_size=args.batch_size,
                         seed=seed,
+                        tuned_lrs=tuned_lrs,
                         overwrite=args.overwrite,
                         dry_run=args.dry_run,
                     )

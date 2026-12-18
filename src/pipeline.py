@@ -30,12 +30,8 @@ from src.adaptation import tent
 from src.adaptation import eata
 from src.adaptation import sar
 from src.adaptation import deyo
-from src.adaptation import cotta
-from src.adaptation import mgtta
-from src.adaptation import becotta
 from src.adaptation.sam import SAM
 from src.dataset.dataset import get_data, prepare_test_data
-from src.adaptation.vpt import FOAViT
 from src.adaptation.moetta import MoETTA
 from src.adaptation.moe_normalization import switch_to_MoE
 
@@ -298,11 +294,16 @@ def configure_model(config: Config, wilds_dataset=None):
                 reset_constant_em=config.algo.sar.reset_constant_em,
             )
         case "cotta":
+            from src.adaptation import cotta
+
             net = cotta.configure_model(net)
             params, _ = cotta.collect_params(net)
             optimizer = torch.optim.SGD(params, lr=config.algo.cotta.lr, momentum=0.9)
             adapt_model = cotta.CoTTA(net, optimizer, steps=1, episodic=False)
         case "mgtta":
+            from src.adaptation import mgtta
+            from src.adaptation.vpt import FOAViT
+
             net = FOAViT(net).to(device)
             mgg = mgtta.create_mgg(
                 config.algo.mgtta.mgg_path,
@@ -325,6 +326,8 @@ def configure_model(config: Config, wilds_dataset=None):
             )
             adapt_model.configure_model()
         case "becotta":
+            from src.adaptation import becotta
+
             net = becotta.configure_model(net, config)
             params, _ = becotta.collect_params(net)
             optimizer = torch.optim.Adam(
