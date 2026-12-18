@@ -41,7 +41,7 @@ COMMON_CORRUPTIONS_4 = [
 ]
 
 class Camelyon17TargetStream(Dataset):
-    def __init__(self, root_dir):
+    def __init__(self, root_dir, indices_path=None):
         self.dataset = get_dataset(
             dataset="camelyon17",
             root_dir=root_dir,
@@ -49,28 +49,28 @@ class Camelyon17TargetStream(Dataset):
         )
 
         # Target hospitals: 1 and 2
-        metadata = self.dataset.metadata_array
-        hospital_ids = metadata[:, 0]
+        if indices_path is not None:
+            self.indices = torch.load(
+                indices_path,
+                map_location="cpu",
+                weights_only=True
+            ).long()
 
-        self.indices = torch.where(
-            (hospital_ids == 1) | (hospital_ids == 2)
-        )[0]
+            assert len(self.indices) == 30000
+            assert len(torch.unique(self.indices)) == 30000
 
-        # Exact preprocessing used during source-model fine-tuning
-        self.transform = transforms.Compose([
-            transforms.Resize((224, 224)),
-            transforms.ToTensor(),
-            transforms.Normalize(
-                mean=[0.485, 0.456, 0.406],
-                std=[0.229, 0.224, 0.225],
-            ),
-        ])
+        else:
+            metadata = self.dataset.metadata
+            hospital_ids = metadata[:, 0]
 
-        # Deterministic mixed stream
-        generator = torch.Generator().manual_seed(42)
-        self.indices = self.indices[
-            torch.randperm(len(self.indices), generator=generator)
-        ]
+            self.indices = torch.where(
+                (hospital_ids == 1) | (hospital_ids == 2)
+            )[0]
+
+            generator = torch.Generator().manual_seed(42)
+            self.indices = self.indices[
+                torch.randperm(len(self.indices), generator=generator)
+            ]
 
     def __len__(self):
         return len(self.indices)
@@ -197,7 +197,8 @@ def prepare_test_data(config: Config):
             test_set = torch.utils.data.ConcatDataset(dataset_list)  # 合并多个dataset
         case "camelyon17":
             test_set = Camelyon17TargetStream(
-                root_dir="/content/camelyon17_local"
+                root_dir="/content/camelyon17_local",
+                indices_path=config.data.stream_manifest_path
             )
         case _:
             raise ValueError("Corruption not found!")

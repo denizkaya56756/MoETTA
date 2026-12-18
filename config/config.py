@@ -50,6 +50,7 @@ class ModelConfig:
 
 @dataclass
 class DataConfig:
+    stream_manifest_path: str | Path | None = None
     num_class: int = 1000
     used_data_num: int = -1  # -1 means to use all the data
     shuffle: bool = True
