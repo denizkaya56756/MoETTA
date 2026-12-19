@@ -24,11 +24,11 @@ METHODS_ALL = ("noadapt", "tent", "eata", "sar", "deyo", "moetta")
 METHODS_ADAPT = ("tent", "eata", "sar", "deyo", "moetta")
 
 LR_GRID: dict[str, list[str]] = {
-    "tent": ["1e-4", "5e-4", "1e-3"],
-    "eata": ["1e-4", "5e-4", "1e-3"],
-    "sar": ["1e-4", "5e-4", "1e-3"],
-    "deyo": ["5e-5", "1e-4", "5e-4"],
-    "moetta": ["3e-4", "1e-3", "3e-3"],
+    "tent": ["3e-4", "1e-3", "3e-3", "1e-2"],
+    "eata": ["3e-4", "1e-3", "3e-3", "1e-2"],
+    "sar": ["3e-4", "1e-3", "3e-3", "1e-2"],
+    "deyo": ["1e-4", "5e-4", "1e-3"],
+    "moetta": ["1e-3", "3e-3", "1e-2", "3e-2"],
 }
 
 
@@ -39,6 +39,19 @@ def select_best_validation_lrs(tuning_dir: Path, write_json: bool = True) -> dic
     if not tuning_dir.exists():
         return selected
 
+    noadapt_val: dict[str, float] | None = None
+    noadapt_path = tuning_dir / "noadapt" / "metrics.json"
+    if noadapt_path.exists():
+        with open(noadapt_path, "r", encoding="utf-8") as f:
+            noadapt_data = json.load(f)
+        na_ov = noadapt_data.get("overall", {})
+        if na_ov.get("balanced_accuracy") is not None:
+            noadapt_val = {
+                "balanced_accuracy": float(na_ov["balanced_accuracy"]),
+                "accuracy": float(na_ov["accuracy"]) if na_ov.get("accuracy") is not None else 0.0,
+                "ece": float(na_ov["ece"]) if na_ov.get("ece") is not None else 1.0,
+            }
+
     for algo, lrs in LR_GRID.items():
         candidates: list[dict] = []
         for lr in lrs:
@@ -48,6 +61,7 @@ def select_best_validation_lrs(tuning_dir: Path, write_json: bool = True) -> dic
             with open(m_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             overall = data.get("overall", {})
+            diagnostics = data.get("diagnostics", {})
             bal_acc = overall.get("balanced_accuracy")
             ece = overall.get("ece")
             acc = overall.get("accuracy")
@@ -59,18 +73,30 @@ def select_best_validation_lrs(tuning_dir: Path, write_json: bool = True) -> dic
                     "balanced_accuracy": float(bal_acc),
                     "accuracy": float(acc) if acc is not None else 0.0,
                     "ece": float(ece) if ece is not None else 1.0,
+                    "active_sample_fraction": diagnostics.get("active_sample_fraction"),
+                    "param_delta_rel_norm": diagnostics.get("param_delta_rel_norm"),
                 }
             )
         if candidates:
             candidates.sort(key=lambda c: (c["balanced_accuracy"], -c["ece"]), reverse=True)
-            selected[algo] = candidates[0]["lr"]
+            best = candidates[0]
+            selected[algo] = best["lr"]
             details[algo] = candidates
+            if noadapt_val is not None and best["balanced_accuracy"] < noadapt_val["balanced_accuracy"]:
+                print(
+                    f"[WARN] Best validation balanced_accuracy for `{algo}` "
+                    f"(lr={best['lr']}: {best['balanced_accuracy']*100:.2f}%) is below "
+                    f"`noadapt` ({noadapt_val['balanced_accuracy']*100:.2f}%)."
+                )
 
     if write_json and selected:
         tuning_dir.mkdir(parents=True, exist_ok=True)
         out_file = tuning_dir / "selected_lrs.json"
+        payload: dict = {"selected_lrs": selected, "trials": details}
+        if noadapt_val is not None:
+            payload["noadapt_validation"] = noadapt_val
         with open(out_file, "w", encoding="utf-8") as f:
-            json.dump({"selected_lrs": selected, "trials": details}, f, indent=2)
+            json.dump(payload, f, indent=2)
     return selected
 
 
@@ -223,6 +249,19 @@ def main() -> None:
     elif args.stage == "tuning":
         val_manifest = args.manifests_dir / "validation_indices.pt"
         tuning_dir = args.results_dir / "step1_tuning"
+        run_job(
+            repo_root,
+            py,
+            tuning_dir / "noadapt",
+            args.data_root,
+            ckpt1,
+            val_manifest,
+            "noadapt",
+            batch_size=args.batch_size,
+            seed=42,
+            overwrite=args.overwrite,
+            dry_run=args.dry_run,
+        )
         for algo, lrs in LR_GRID.items():
             for lr in lrs:
                 run_job(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import json
 from pathlib import Path
 from typing import Sequence
@@ -205,12 +206,58 @@ def _sample_with_prevalence(
     return combined[torch.randperm(len(combined), generator=generator)]
 
 
+def _select_balanced_val_slides(
+    all_h_slides: list[int],
+    slide_ids_h: torch.Tensor,
+    labels_h: torch.Tensor,
+    val_slides_per_hospital: int,
+    cap_per_hospital: int,
+) -> list[int]:
+    """Select `val_slides_per_hospital` slides whose combined tumor prevalence matches the hospital prior (~0.50)."""
+    n_slides = len(all_h_slides)
+    if n_slides <= val_slides_per_hospital:
+        raise ValueError(
+            f"Hospital has only {n_slides} slides; cannot hold out {val_slides_per_hospital}."
+        )
+    total_h = int(labels_h.numel())
+    hosp_prev = float(labels_h.float().mean().item()) if total_h > 0 else 0.5
+    ideal_val_size = (val_slides_per_hospital / n_slides) * total_h
+    min_eval_required = min(cap_per_hospital, int(0.5 * total_h))
+
+    slide_counts: dict[int, tuple[int, int]] = {}
+    for s_id in all_h_slides:
+        m = slide_ids_h == s_id
+        slide_counts[s_id] = (int(m.sum().item()), int(labels_h[m].sum().item()))
+
+    total_pos = sum(pos for _, pos in slide_counts.values())
+    candidates: list[tuple[bool, float, tuple[int, ...]]] = []
+    for combo in itertools.combinations(all_h_slides, val_slides_per_hospital):
+        v_cnt = sum(slide_counts[s][0] for s in combo)
+        v_pos = sum(slide_counts[s][1] for s in combo)
+        e_cnt = total_h - v_cnt
+        e_pos = total_pos - v_pos
+        if v_cnt == 0 or e_cnt == 0:
+            continue
+        v_prev = v_pos / v_cnt
+        e_prev = e_pos / e_cnt
+        is_infeasible = not (0.25 <= v_prev <= 0.75 and e_cnt >= min_eval_required)
+        size_penalty = 0.05 * abs(v_cnt - ideal_val_size) / max(ideal_val_size, 1.0)
+        score = abs(v_prev - hosp_prev) + abs(e_prev - hosp_prev) + size_penalty
+        candidates.append((is_infeasible, round(score, 12), combo))
+
+    if not candidates:
+        return list(all_h_slides[:val_slides_per_hospital])
+    candidates.sort()
+    return list(candidates[0][2])
+
+
 def build_all_camelyon17_manifests(
     output_dir: str | Path,
     root_dir: str | Path | None = None,
     wilds_dataset=None,
     existing_val_manifest: str | Path | None = None,
     val_slides_per_hospital: int = 2,
+    balance_val_hospitals: bool = True,
     cap_per_hospital: int = 15000,
     forgetting_source_cap: int = 15000,
     seeds: Sequence[int] = (42, 123, 999),
@@ -251,19 +298,28 @@ def build_all_camelyon17_manifests(
     else:
         val_parts = []
         for h_id in CAMELYON17_TARGET_HOSPITALS:
-            all_h_slides = sorted(torch.unique(slide_ids[hospital_ids == h_id]).tolist())
-            if len(all_h_slides) <= val_slides_per_hospital:
-                raise ValueError(
-                    f"Hospital {h_id} has only {len(all_h_slides)} slides; cannot hold out {val_slides_per_hospital}."
-                )
-            val_slides = all_h_slides[:val_slides_per_hospital]
-            eval_slides = all_h_slides[val_slides_per_hospital:]
+            h_mask = hospital_ids == h_id
+            all_h_slides = sorted(torch.unique(slide_ids[h_mask]).tolist())
+            val_slides = _select_balanced_val_slides(
+                all_h_slides=all_h_slides,
+                slide_ids_h=slide_ids[h_mask],
+                labels_h=labels[h_mask],
+                val_slides_per_hospital=val_slides_per_hospital,
+                cap_per_hospital=cap_per_hospital,
+            )
+            eval_slides = [s for s in all_h_slides if s not in val_slides]
             val_slides_by_hosp[h_id] = val_slides
             eval_slides_by_hosp[h_id] = eval_slides
-            mask = (hospital_ids == h_id) & torch.isin(slide_ids, torch.tensor(val_slides))
+            mask = h_mask & torch.isin(slide_ids, torch.tensor(val_slides, dtype=torch.long))
             val_parts.append(torch.where(mask)[0])
-        val_raw = torch.cat(val_parts, dim=0)
         val_gen = torch.Generator().manual_seed(0)
+        if balance_val_hospitals and len(val_parts) > 1:
+            val_cap = min(int(p.numel()) for p in val_parts)
+            val_parts = [
+                p[torch.randperm(len(p), generator=val_gen)[:val_cap]]
+                for p in val_parts
+            ]
+        val_raw = torch.cat(val_parts, dim=0)
         val_indices = val_raw[torch.randperm(len(val_raw), generator=val_gen)]
 
     # Strict slide-disjoint assertion across validation and evaluation pools

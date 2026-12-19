@@ -108,6 +108,15 @@ def _compute_adaptation_diagnostics(
     }
 
 
+def _resolve_active_lr(config: Config) -> float | None:
+    algo = config.algo.algorithm
+    if algo == "noadapt":
+        return None
+    algo_cfg = getattr(config.algo, algo, None)
+    lr = getattr(algo_cfg, "lr", None) if algo_cfg is not None else None
+    return float(lr) if lr is not None else None
+
+
 @CumulativeTimer
 def validate(val_loader, model, config: Config):
     device = resolve_device(config.env.device)
@@ -195,6 +204,9 @@ def validate(val_loader, model, config: Config):
     )
     metrics_summary["config_metadata"] = {
         "algorithm": config.algo.algorithm,
+        "lr": _resolve_active_lr(config),
+        "eata_d_margin": config.algo.eata.d_margin if config.algo.algorithm == "eata" else None,
+        "sar_reset_constant_em": config.algo.sar.reset_constant_em if config.algo.algorithm == "sar" else None,
         "model": config.model.model,
         "checkpoint_path": str(config.model.checkpoint_path) if config.model.checkpoint_path else None,
         "corruption": config.data.corruption,

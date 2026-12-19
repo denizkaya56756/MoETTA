@@ -76,7 +76,14 @@ def main() -> None:
     print(f"Generated {len(summary['manifests'])} manifests in {args.output_dir}:")
     print(json.dumps(summary["val_slides_by_hospital"], indent=2))
     for name, meta in summary["manifests"].items():
-        print(f"  - {name}: total={meta['total']}, tumor_frac={meta['overall_tumor_fraction']}")
+        per_h = ", ".join(
+            f"h{h_id}:n={h_info['count']}/tumor={h_info['tumor_fraction']:.4f}"
+            for h_id, h_info in meta["per_hospital"].items()
+        )
+        print(
+            f"  - {name}: total={meta['total']}, "
+            f"tumor_frac={meta['overall_tumor_fraction']:.4f} [{per_h}]"
+        )
 
 
 if __name__ == "__main__":
