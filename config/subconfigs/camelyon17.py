@@ -46,6 +46,12 @@ config_camelyon17 = replace(
     algo=replace(
         _base.algo,
         algorithm="moetta",
+        freda=replace(
+            _base.algo.freda,
+            lr=1e-4,
+            n_clusters=4,
+            d_margin=0.85,
+        ),
     ),
 )
 

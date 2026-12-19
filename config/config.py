@@ -234,8 +234,27 @@ class MoETTAConfig:
                 else [int(x) for x in self.normal_layer.split(',') if x]
             )
 @dataclass
+class FreDAConfig:
+    lr: float = 1e-4
+    momentum: float = 0.9
+    n_clusters: int = 4
+    cluster_size: int = 0  # 0 => match current batch_size (as in official FreDA configs)
+    kmeans_size: int = 512
+    kmeans_iters: int = 10
+    comm_interval: int = 10
+    e_margin_coeff: float = 0.4
+    d_margin: float = 0.05
+    aug_alpha: float = 0.1
+    aug_weight: float = 0.5
+    fisher_alpha: float = 0.0
+    fisher_size: int = 2000
+    log_routing: bool = True
+
+
+@dataclass
 class AlgorithmConfig:
     moetta: MoETTAConfig = field(default_factory=MoETTAConfig)
+    freda: FreDAConfig = field(default_factory=FreDAConfig)
     eata: EATAConfig = field(default_factory=EATAConfig)
     tent: TentConfig = field(default_factory=TentConfig)
     deyo: DeYOConfig = field(default_factory=DeYOConfig)
@@ -244,7 +263,7 @@ class AlgorithmConfig:
     becotta: BECoTTAConfig = field(default_factory=BECoTTAConfig)
     mgtta: MGTTAConfig = field(default_factory=MGTTAConfig)
     algorithm: Literal[
-        "tent", "eata", "deyo", "sar", "cotta", "mgtta", "becotta", "moetta", "noadapt"
+        "tent", "eata", "deyo", "sar", "cotta", "mgtta", "becotta", "moetta", "freda", "noadapt"
     ] = "tent"
     switch_to_MoE: bool = False
 

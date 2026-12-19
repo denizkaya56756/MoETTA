@@ -13,7 +13,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-ALGO_ORDER = ("noadapt", "tent", "eata", "sar", "deyo", "moetta")
+ALGO_ORDER = ("noadapt", "tent", "eata", "sar", "deyo", "freda", "moetta")
 
 
 def _algo_sort_key(algo: str) -> tuple[int, str]:
@@ -340,12 +340,21 @@ def _run_name_group_key(r: dict) -> tuple[str, int]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--results-dir", type=Path, required=True, help="Root folder containing run subdirectories.")
+    parser.add_argument(
+        "--results-dir",
+        type=Path,
+        nargs="+",
+        required=True,
+        help="One or more root folders containing run subdirectories (e.g. camelyon17_v2 camelyon17_freda).",
+    )
     parser.add_argument("--output-dir", type=Path, default=None, help="Where to save tables and plots.")
     args = parser.parse_args()
 
-    out_dir = args.output_dir or (args.results_dir / "_summary")
-    runs = load_all_runs(args.results_dir)
+    out_dir = args.output_dir or (args.results_dir[0] / "_summary")
+    runs: list[dict] = []
+    for r_dir in args.results_dir:
+        if r_dir.exists():
+            runs.extend(load_all_runs(r_dir))
     if not runs:
         raise SystemExit(f"No metrics.json files found under {args.results_dir}")
 

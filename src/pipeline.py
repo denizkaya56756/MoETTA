@@ -132,10 +132,18 @@ def validate(val_loader, model, config: Config):
         "batch_size": config.train.batch_size,
         "seed": config.train.seed,
         "num_class": config.data.num_class,
-        "num_expert": config.algo.moetta.num_expert if config.algo.algorithm == "moetta" else None,
+        "num_expert": (
+            config.algo.moetta.num_expert
+            if config.algo.algorithm == "moetta"
+            else (config.algo.freda.n_clusters if config.algo.algorithm == "freda" else None)
+        ),
         "lb_coeff": config.algo.moetta.lb_coeff if config.algo.algorithm == "moetta" else None,
         "disabled_layer": config.algo.moetta.disabled_layer if config.algo.algorithm == "moetta" else None,
         "normal_layer": config.algo.moetta.normal_layer if config.algo.algorithm == "moetta" else None,
+        "freda_n_clusters": config.algo.freda.n_clusters if config.algo.algorithm == "freda" else None,
+        "freda_comm_interval": config.algo.freda.comm_interval if config.algo.algorithm == "freda" else None,
+        "freda_aug_weight": config.algo.freda.aug_weight if config.algo.algorithm == "freda" else None,
+        "freda_d_margin": config.algo.freda.d_margin if config.algo.algorithm == "freda" else None,
     }
 
     overall_m = metrics_summary.get("overall", {})
@@ -155,7 +163,7 @@ def validate(val_loader, model, config: Config):
                         wandb.run.summary[f"{split_key}/{metric_k}"] = metric_v
 
     routing_export = None
-    if config.algo.algorithm == "moetta" and hasattr(model, "export_routing_and_experts"):
+    if config.algo.algorithm in ("moetta", "freda") and hasattr(model, "export_routing_and_experts"):
         routing_export = model.export_routing_and_experts()
         routing_export["hospital_ids"] = prediction_tensors.get("hospital_ids")
         routing_export["targets"] = prediction_tensors.get("targets")
@@ -360,6 +368,72 @@ def configure_model(config: Config, wilds_dataset=None):
                 normal_layer=config.algo.moetta.normal_layer,
                 pass_through_coeff=config.algo.moetta.pass_through_coeff,
                 global_router_idx=config.algo.moetta.global_router_idx,
+                device=device_str,
+            )
+        case "freda":
+            from src.adaptation.freda import FreDA, configure_model as configure_freda_model
+
+            fishers = None
+            if config.algo.freda.fisher_alpha > 0.0:
+                if config.data.corruption == "camelyon17":
+                    from src.dataset.camelyon17 import Camelyon17FisherDataset
+
+                    fisher_dataset = Camelyon17FisherDataset(
+                        root_dir=config.env.camelyon17_data_path,
+                        fisher_size=config.algo.freda.fisher_size,
+                        seed=config.train.seed,
+                        wilds_dataset=wilds_dataset,
+                    )
+                else:
+                    base_fisher = get_data("original", config)
+                    take = min(config.algo.freda.fisher_size, len(base_fisher))
+                    fisher_dataset = Subset(base_fisher, torch.randperm(len(base_fisher))[:take])
+                fisher_loader = torch.utils.data.DataLoader(
+                    fisher_dataset,
+                    batch_size=config.train.batch_size,
+                    shuffle=False,
+                    num_workers=config.train.workers,
+                    pin_memory=(device.type == "cuda"),
+                )
+                net = configure_freda_model(net)
+                params, _ = eata.collect_params(net)
+                ewc_opt = torch.optim.SGD(params, 0.001)
+                fishers = {}
+                loss_fn = nn.CrossEntropyLoss().to(device)
+                for iter_, batch in enumerate(fisher_loader, start=1):
+                    images = batch[0].to(device, non_blocking=(device.type == "cuda"))
+                    outputs = net(images)
+                    _, pseudo_targets = outputs.max(1)
+                    loss = loss_fn(outputs, pseudo_targets)
+                    loss.backward()
+                    for name, param in net.named_parameters():
+                        if param.grad is not None:
+                            g2 = param.grad.data.clone().detach() ** 2
+                            fisher = g2 + fishers[name][0] if (iter_ > 1 and name in fishers) else g2
+                            if iter_ == len(fisher_loader):
+                                fisher = fisher / iter_
+                            fishers[name] = [fisher, param.data.clone().detach()]
+                    ewc_opt.zero_grad()
+                del ewc_opt
+
+            adapt_model = FreDA(
+                model=net,
+                num_classes=config.data.num_class,
+                lr=config.algo.freda.lr,
+                momentum=config.algo.freda.momentum,
+                n_clusters=config.algo.freda.n_clusters,
+                cluster_size=config.algo.freda.cluster_size,
+                kmeans_size=config.algo.freda.kmeans_size,
+                kmeans_iters=config.algo.freda.kmeans_iters,
+                comm_interval=config.algo.freda.comm_interval,
+                e_margin_coeff=config.algo.freda.e_margin_coeff,
+                d_margin=config.algo.freda.d_margin,
+                aug_alpha=config.algo.freda.aug_alpha,
+                aug_weight=config.algo.freda.aug_weight,
+                fisher_alpha=config.algo.freda.fisher_alpha,
+                fishers=fishers,
+                batch_size_hint=config.train.batch_size,
+                log_routing=config.algo.freda.log_routing,
                 device=device_str,
             )
         case _:
