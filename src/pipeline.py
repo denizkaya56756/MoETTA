@@ -45,6 +45,69 @@ def resolve_device(requested_device: str) -> torch.device:
     return torch.device(requested_device)
 
 
+def _snapshot_trainable_params(model) -> dict[str, torch.Tensor]:
+    """Snapshot trainable parameter tensors on CPU for end-of-run ||Δθ|| / ||θ|| diagnostics."""
+    return {
+        name: param.detach().cpu().float().clone()
+        for name, param in model.named_parameters()
+        if param.requires_grad
+    }
+
+
+def _compute_adaptation_diagnostics(
+    model,
+    init_params: dict[str, torch.Tensor],
+    algorithm: str,
+    total_samples: int,
+) -> dict:
+    """Compute parameter relative update norm and active-sample fraction across TTA methods."""
+    sq_delta = 0.0
+    sq_init = 0.0
+    n_trainable = 0
+    for name, param in model.named_parameters():
+        if name in init_params:
+            p_final = param.detach().cpu().float()
+            p_init = init_params[name]
+            sq_delta += float((p_final - p_init).pow(2).sum().item())
+            sq_init += float(p_init.pow(2).sum().item())
+            n_trainable += int(p_init.numel())
+
+    delta_norm = math.sqrt(sq_delta)
+    init_norm = math.sqrt(sq_init)
+    rel_norm = delta_norm / max(init_norm, 1e-12) if init_norm > 0.0 else 0.0
+
+    stage1_cnt: int | None = None
+    active_cnt: int | None = None
+    if algorithm == "noadapt":
+        active_cnt = 0
+    elif algorithm == "tent":
+        active_cnt = int(total_samples)
+    elif algorithm == "eata":
+        stage1_cnt = int(getattr(model, "num_samples_update_1", 0))
+        active_cnt = int(getattr(model, "num_samples_update_2", 0))
+    elif algorithm == "sar":
+        active_cnt = int(getattr(model, "num_backwards", 0))
+    elif algorithm == "deyo":
+        stage1_cnt = int(getattr(model, "num_samples_update_1", 0))
+        active_cnt = int(getattr(model, "num_samples_update_2", 0))
+    elif algorithm == "moetta":
+        seen = int(getattr(model, "seen_cnt", total_samples))
+        filtered = int(getattr(model, "filtered_cnt", 0))
+        active_cnt = max(0, seen - filtered)
+
+    denom = max(int(total_samples), 1)
+    return {
+        "num_trainable_params": n_trainable,
+        "param_init_l2_norm": init_norm,
+        "param_delta_l2_norm": delta_norm,
+        "param_delta_rel_norm": rel_norm,
+        "stage1_sample_count": stage1_cnt,
+        "stage1_sample_fraction": (stage1_cnt / denom) if stage1_cnt is not None else None,
+        "active_sample_count": active_cnt,
+        "active_sample_fraction": (active_cnt / denom) if active_cnt is not None else None,
+    }
+
+
 @CumulativeTimer
 def validate(val_loader, model, config: Config):
     device = resolve_device(config.env.device)
@@ -59,6 +122,7 @@ def validate(val_loader, model, config: Config):
         ece_bins=config.data.ece_bins,
         window_size=config.data.trajectory_window,
     )
+    init_trainable_params = _snapshot_trainable_params(model)
 
     n_top1, n_top5, n_sample = 0, 0, 0
     wall_start = time.perf_counter()
@@ -122,6 +186,12 @@ def validate(val_loader, model, config: Config):
     metrics_summary, prediction_tensors = evaluator.summarize(
         total_wall_time_sec=total_wall_sec,
         peak_vram_bytes=peak_vram_bytes,
+    )
+    metrics_summary["diagnostics"] = _compute_adaptation_diagnostics(
+        model=model,
+        init_params=init_trainable_params,
+        algorithm=config.algo.algorithm,
+        total_samples=n_sample,
     )
     metrics_summary["config_metadata"] = {
         "algorithm": config.algo.algorithm,

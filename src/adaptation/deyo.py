@@ -43,6 +43,8 @@ class DeYO(nn.Module):
         self.model_state, self.optimizer_state = copy_model_and_optimizer(
             self.model, self.optimizer
         )
+        self.num_samples_update_1 = 0
+        self.num_samples_update_2 = 0
 
     def forward(self, x, targets=None, flag=True, group=None):
         if self.episodic:
@@ -102,6 +104,9 @@ class DeYO(nn.Module):
                         flag,
                         group,
                     )
+        if flag:
+            self.num_samples_update_1 += int(backward)
+            self.num_samples_update_2 += int(final_backward)
         if wandb.run is not None and wandb.run.summary is not None:
             backward_value = wandb.run.summary.get("backward", 0)
             final_backward_value = wandb.run.summary.get("final_backward", 0)
